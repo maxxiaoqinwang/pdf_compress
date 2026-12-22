@@ -1,5 +1,29 @@
 import { describe, expect, it, vi } from "vitest";
-import { advanceContinuousScroll, isNearScrollEnd, primeContinuousScroll } from "./scrollAdvance";
+import {
+  advanceContinuousScroll,
+  advanceImageDocumentScroll,
+  isNearScrollEnd,
+  keepImageDocumentScrollOnReformat,
+  primeContinuousScroll,
+  scrollImageDocumentToEnd
+} from "./scrollAdvance";
+
+function createImageDocumentContents(
+  classNames: string[],
+  metrics: { scrollTop: number; clientHeight: number; scrollHeight: number }
+) {
+  const scroller = { ...metrics, scrollTo: vi.fn() };
+  const classes = new Set(classNames);
+  return {
+    scroller,
+    contents: {
+      document: {
+        documentElement: { classList: { contains: (name: string) => classes.has(name) } },
+        scrollingElement: scroller
+      }
+    }
+  };
+}
 
 describe("isNearScrollEnd", () => {
   it("detects when a scroller is near the bottom", () => {
@@ -97,5 +121,123 @@ describe("advanceContinuousScroll", () => {
         "next"
       )
     ).resolves.toBe(false);
+  });
+});
+
+describe("advanceImageDocumentScroll", () => {
+  it("pages through a multi-image chapter before epub.js turns to the next section", () => {
+    const { contents, scroller } = createImageDocumentContents(["reader-image-document"], {
+      scrollTop: 0,
+      clientHeight: 844,
+      scrollHeight: 33592
+    });
+
+    expect(advanceImageDocumentScroll([contents], "next")).toBe(true);
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 743, behavior: "smooth" });
+  });
+
+  it("lets the page turn happen at the end or start of the chapter", () => {
+    const atEnd = createImageDocumentContents(["reader-image-document"], {
+      scrollTop: 32748,
+      clientHeight: 844,
+      scrollHeight: 33592
+    });
+    const atStart = createImageDocumentContents(["reader-image-document"], {
+      scrollTop: 0,
+      clientHeight: 844,
+      scrollHeight: 33592
+    });
+
+    expect(advanceImageDocumentScroll([atEnd.contents], "next")).toBe(false);
+    expect(advanceImageDocumentScroll([atStart.contents], "prev")).toBe(false);
+  });
+
+  it("leaves single-image pages and text chapters to the normal page turn", () => {
+    const singleImage = createImageDocumentContents(
+      ["reader-image-document", "reader-image-page"],
+      { scrollTop: 0, clientHeight: 844, scrollHeight: 2400 }
+    );
+    const text = createImageDocumentContents([], {
+      scrollTop: 0,
+      clientHeight: 844,
+      scrollHeight: 2400
+    });
+
+    expect(advanceImageDocumentScroll([singleImage.contents, text.contents], "next")).toBe(false);
+    expect(singleImage.scroller.scrollTo).not.toHaveBeenCalled();
+    expect(text.scroller.scrollTo).not.toHaveBeenCalled();
+  });
+});
+
+describe("scrollImageDocumentToEnd", () => {
+  it("lands at the end of a multi-image chapter reached with the previous-page control", () => {
+    const { contents, scroller } = createImageDocumentContents(["reader-image-document"], {
+      scrollTop: 0,
+      clientHeight: 844,
+      scrollHeight: 30000
+    });
+
+    expect(scrollImageDocumentToEnd(contents)).toBe(true);
+    expect(scroller.scrollTop).toBe(29156);
+  });
+
+  it("ignores single-image pages", () => {
+    const { contents, scroller } = createImageDocumentContents(
+      ["reader-image-document", "reader-image-page"],
+      { scrollTop: 0, clientHeight: 844, scrollHeight: 2400 }
+    );
+
+    expect(scrollImageDocumentToEnd(contents)).toBe(false);
+    expect(scroller.scrollTop).toBe(0);
+  });
+});
+
+describe("keepImageDocumentScrollOnReformat", () => {
+  function createReformattingContents(classNames: string[]) {
+    const scroller = { scrollTop: 3000 };
+    const classes = new Set(classNames);
+    const scrollTo = vi.fn(() => {
+      scroller.scrollTop = 0;
+    });
+    const contents = {
+      document: {
+        documentElement: { classList: { contains: (name: string) => classes.has(name) } }
+      },
+      window: { scrollTo } as { scrollTo: (x: number, y: number) => void },
+      meta: "",
+      // Mirrors epub.js 0.3.93: Contents.viewport() rewrites the viewport meta
+      // and then calls this.window.scrollTo(0, 0). Layout.format() runs it on
+      // every content resize, i.e. whenever a lazy image is decoded.
+      viewport(this: { window: { scrollTo: (x: number, y: number) => void }; meta: string }, options?: { width: number }) {
+        this.meta = `width=${options?.width}`;
+        this.window.scrollTo(0, 0);
+        return options;
+      }
+    };
+    return { contents, scroller, scrollTo };
+  }
+
+  it("keeps the reading position of an image document when epub.js re-formats it", () => {
+    const { contents, scroller, scrollTo } = createReformattingContents(["reader-image-document"]);
+
+    keepImageDocumentScrollOnReformat(contents);
+    keepImageDocumentScrollOnReformat(contents);
+    const settings = { width: 390 };
+
+    expect(contents.viewport(settings)).toBe(settings);
+    expect(contents.meta).toBe("width=390");
+    expect(scroller.scrollTop).toBe(3000);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(contents.window.scrollTo).toBe(scrollTo);
+  });
+
+  it("keeps epub.js' reset for text chapters", () => {
+    const { contents, scroller, scrollTo } = createReformattingContents([]);
+
+    keepImageDocumentScrollOnReformat(contents);
+    contents.viewport({ width: 390 });
+
+    expect(scrollTo).toHaveBeenCalledWith(0, 0);
+    expect(scroller.scrollTop).toBe(0);
   });
 });
