@@ -245,6 +245,135 @@ describe("installLazyEpubResourceLoading", () => {
     controller.destroy();
   });
 
+  describe("inside a sandboxed iframe whose own callbacks never run (WebKit)", () => {
+    // epub.js sandboxes its iframe without allow-scripts. WebKit then drops
+    // every requestAnimationFrame, scroll, resize and load callback registered
+    // on that iframe's window or document; only the reader's window still runs.
+    function renderStripChapter() {
+      let contentHook:
+        | ((document: Document, section: { url: string; unload: () => void }) => Promise<void>)
+        | undefined;
+      const getBlob = vi.fn(async (path: string) => new Blob([path], { type: "image/jpeg" }));
+      URL.createObjectURL = vi.fn((blob: Blob) => `blob:https://reader.test/${blob.size}`);
+      URL.revokeObjectURL = vi.fn();
+      const book = {
+        archive: { getBlob, getText: vi.fn() },
+        spine: {
+          hooks: {
+            content: {
+              register(hook: typeof contentHook) {
+                contentHook = hook;
+              },
+              deregister: vi.fn()
+            }
+          }
+        }
+      } as unknown as Book;
+      const controller = installLazyEpubResourceLoading(book);
+      const document = new DOMParser().parseFromString(
+        `<html xmlns="http://www.w3.org/1999/xhtml"><body>
+          <div><img src="../Images/strip-1.jpg" /></div>
+          <div><img src="../Images/strip-2.jpg" /></div>
+          <div><img src="../Images/strip-3.jpg" /></div>
+        </body></html>`,
+        "application/xhtml+xml"
+      );
+      const sandboxedWindow = {
+        innerWidth: 390,
+        innerHeight: 844,
+        frameElement: null,
+        requestAnimationFrame: vi.fn(() => 1),
+        cancelAnimationFrame: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn()
+      };
+      Object.defineProperty(document, "defaultView", { configurable: true, value: sandboxedWindow });
+      const tops = [0, 5000, 10000];
+      Array.from(document.querySelectorAll("img")).forEach((image, index) => {
+        Object.defineProperty(image, "getBoundingClientRect", {
+          configurable: true,
+          value: () => ({
+            x: 0,
+            y: tops[index],
+            left: 0,
+            right: 390,
+            top: tops[index],
+            bottom: tops[index] + 2000,
+            width: 390,
+            height: 2000,
+            toJSON: () => ({})
+          })
+        });
+      });
+      const section = { url: "/OPS/Text/strips.xhtml", unload: vi.fn() };
+      return { contentHook: () => contentHook, controller, document, getBlob, section, tops };
+    }
+
+    it("still loads a strip once it scrolls into view", async () => {
+      const { contentHook, controller, document, getBlob, section, tops } = renderStripChapter();
+      await contentHook()?.(document, section);
+      controller.activateDocument(document);
+      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledWith("/OPS/Images/strip-1.jpg"));
+
+      // The chapter scrolls inside its iframe; WebKit fires no event for it.
+      tops[1] = 100;
+      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledWith("/OPS/Images/strip-2.jpg"));
+      expect(getBlob).not.toHaveBeenCalledWith("/OPS/Images/strip-3.jpg");
+
+      controller.destroy();
+    });
+
+    it("keeps a decoded strip's aspect ratio without its load event", async () => {
+      const { contentHook, controller, document, getBlob, section } = renderStripChapter();
+      await contentHook()?.(document, section);
+      controller.activateDocument(document);
+      await vi.waitFor(() => expect(getBlob).toHaveBeenCalledWith("/OPS/Images/strip-1.jpg"));
+
+      const strip = document.querySelector("img") as HTMLImageElement;
+      Object.defineProperty(strip, "naturalWidth", { configurable: true, value: 720 });
+      Object.defineProperty(strip, "naturalHeight", { configurable: true, value: 4200 });
+
+      // Without it, an unloaded strip above the screen collapses to the generic
+      // placeholder height and the page jumps.
+      await vi.waitFor(() => expect(strip.style.getPropertyValue("aspect-ratio")).toBe("720 / 4200"));
+      expect(strip.classList.contains("reader-lazy-needs-size")).toBe(false);
+
+      controller.destroy();
+    });
+  });
+
+  it("parks unloaded images on a placeholder GIF that carries pixel data", async () => {
+    let contentHook:
+      | ((document: Document, section: { url: string; unload: () => void }) => Promise<void>)
+      | undefined;
+    const book = {
+      archive: { getBlob: vi.fn(), getText: vi.fn() },
+      spine: {
+        hooks: {
+          content: {
+            register(hook: typeof contentHook) {
+              contentHook = hook;
+            },
+            deregister: vi.fn()
+          }
+        }
+      }
+    } as unknown as Book;
+    const controller = installLazyEpubResourceLoading(book);
+    const document = new DOMParser().parseFromString(
+      '<html xmlns="http://www.w3.org/1999/xhtml"><body><img src="../Images/page.jpg" /></body></html>',
+      "application/xhtml+xml"
+    );
+    await contentHook?.(document, { url: "/OPS/Text/page.xhtml", unload: vi.fn() });
+
+    const source = document.querySelector("img")?.getAttribute("src") ?? "";
+    expect(source.startsWith("data:image/gif;base64,")).toBe(true);
+    // iOS shows a broken-image "?" for a GIF whose image has no data sub-block.
+    expect(getFirstGifImageDataLength(atob(source.split(",")[1]))).toBeGreaterThan(0);
+
+    controller.destroy();
+  });
+
   it("rewrites only the rendered chapter stylesheet and its referenced assets", async () => {
     let contentHook:
       | ((document: Document, section: { url: string; unload: () => void }) => Promise<void>)
@@ -392,3 +521,26 @@ describe("attachLazyResourceCleanup", () => {
     expect(views.remove).toBe(originalRemove);
   });
 });
+
+/** Length of the first data sub-block of the first image in a GIF byte string. */
+function getFirstGifImageDataLength(gif: string): number {
+  const byte = (index: number) => gif.charCodeAt(index);
+  const colorTableSize = (flags: number) => (flags & 0x80 ? 3 * 2 ** ((flags & 0x07) + 1) : 0);
+  let offset = 13 + colorTableSize(byte(10));
+  while (offset < gif.length) {
+    const marker = byte(offset);
+    if (marker === 0x21) {
+      offset += 2;
+      while (byte(offset) !== 0) {
+        offset += byte(offset) + 1;
+      }
+      offset += 1;
+    } else if (marker === 0x2c) {
+      offset += 10 + colorTableSize(byte(offset + 9));
+      return byte(offset + 1);
+    } else {
+      return 0;
+    }
+  }
+  return 0;
+}
