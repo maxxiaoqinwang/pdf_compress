@@ -216,6 +216,21 @@ describe("Reader mobile scroll controls", () => {
     expect(screen.getByText("2 / 10")).toBeInTheDocument();
   });
 
+  it("shows chapter progress for large books whose epub.js percentage is always zero", async () => {
+    const { file } = createTestFile("large-progress.epub", 21);
+    Object.defineProperty(file, "size", { configurable: true, value: LARGE_FILE_SIZE });
+    mocks.book.spine.items = Array.from({ length: 263 }, () => ({}));
+    // Without generated locations epub.js reports percentage 0 for every page.
+    const zeroPercentLocation = { start: { index: 2, cfi: "epubcfi(/6/6)", percentage: 0 } };
+    mocks.rendition.currentLocation.mockReturnValue(zeroPercentLocation);
+
+    render(<Reader file={file} onClose={() => {}} />);
+    await waitFor(() => expect(mocks.rendition.display).toHaveBeenCalled());
+
+    expect(await screen.findByText("第 3/263 章")).toBeInTheDocument();
+    expect(mocks.book.locations.generate).not.toHaveBeenCalled();
+  });
+
   it("keeps image zoom available in scroll mode", async () => {
     const { file } = createTestFile("comic-scroll.epub", 4);
     render(<Reader file={file} onClose={() => {}} />);
@@ -347,6 +362,69 @@ describe("Reader mobile scroll controls", () => {
       changedTouches: [{ clientX: 1, clientY: 400 }]
     });
     await waitFor(() => expect(mocks.rendition.prev).toHaveBeenCalledOnce());
+  });
+
+  it("pages through a tall multi-image chapter before turning to the next section", async () => {
+    const { file } = createTestFile("webtoon.epub", 22);
+    localStorage.setItem(
+      `epub-reader-progress-v2:${createBookKey(file)}`,
+      JSON.stringify({ cfi: null, percentage: null, readingMode: "page", updatedAt: Date.now() })
+    );
+    const createChapter = (scrollHeight: number) => {
+      const contents = createImageContents();
+      const scroller = {
+        scrollTop: 0,
+        clientHeight: 844,
+        scrollHeight,
+        scrollTo: vi.fn((options: ScrollToOptions) => {
+          scroller.scrollTop = options.top ?? scroller.scrollTop;
+        })
+      };
+      Object.defineProperty(contents.document, "scrollingElement", {
+        configurable: true,
+        value: scroller
+      });
+      return { contents, scroller };
+    };
+    const chapterTwo = createChapter(33592);
+    const chapterOne = createChapter(30000);
+    mocks.rendition.getContents.mockReturnValue([chapterTwo.contents]);
+
+    const { container } = render(<Reader file={file} onClose={() => {}} />);
+    await waitFor(() => expect(mocks.rendition.display).toHaveBeenCalled());
+    const contentHook = mocks.rendition.hooks.content.register.mock.calls.at(-1)?.[0] as
+      | ((contents: ReturnType<typeof createImageContents>) => void)
+      | undefined;
+    await act(async () => {
+      contentHook?.(chapterTwo.contents);
+      await Promise.resolve();
+    });
+    const toolbarButton = (label: string) =>
+      container.querySelector(`.bottom-toolbar button[aria-label="${label}"]`) as HTMLButtonElement;
+    const waitForTurnLock = () => new Promise((resolve) => window.setTimeout(resolve, 200));
+
+    fireEvent.click(toolbarButton("下一页"));
+    await waitFor(() =>
+      expect(chapterTwo.scroller.scrollTo).toHaveBeenCalledWith({ top: 743, behavior: "smooth" })
+    );
+    expect(mocks.rendition.next).not.toHaveBeenCalled();
+
+    await waitForTurnLock();
+    chapterTwo.scroller.scrollTop = 33592 - 844;
+    fireEvent.click(toolbarButton("下一页"));
+    await waitFor(() => expect(mocks.rendition.next).toHaveBeenCalledOnce());
+
+    // Back at the top of the chapter, the previous-page control enters the
+    // previous chapter at its last screen instead of its first one.
+    await waitForTurnLock();
+    chapterTwo.scroller.scrollTop = 0;
+    mocks.rendition.prev.mockImplementationOnce(async () => {
+      mocks.rendition.getContents.mockReturnValue([chapterOne.contents]);
+      contentHook?.(chapterOne.contents);
+    });
+    fireEvent.click(toolbarButton("上一页"));
+    await waitFor(() => expect(mocks.rendition.prev).toHaveBeenCalledOnce());
+    await waitFor(() => expect(chapterOne.scroller.scrollTop).toBe(30000 - 844));
   });
 
   it("keeps page edge taps active after changing the hand mode", async () => {

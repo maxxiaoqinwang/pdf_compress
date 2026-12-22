@@ -216,9 +216,7 @@ export function getImageScaleStylesheet(imageScale: number): string {
         touch-action: pan-x pan-y !important;
       }
       html.reader-image-document body {
-        display: flex !important;
-        justify-content: center !important;
-        align-items: flex-start !important;
+        display: block !important;
         width: 100% !important;
         max-width: none !important;
         height: auto !important;
@@ -228,6 +226,13 @@ export function getImageScaleStylesheet(imageScale: number): string {
         background: #000 !important;
         overflow: visible !important;
         touch-action: pan-x pan-y !important;
+      }
+      /* Center only a lone page image. Webtoon-style chapters stack dozens of
+         <div><img></div> blocks, and a row flex body squeezes them to 0 width. */
+      html.reader-image-page body {
+        display: flex !important;
+        justify-content: center !important;
+        align-items: flex-start !important;
       }
       html.reader-image-document img {
         display: block !important;
@@ -250,6 +255,13 @@ export function getImageScaleStylesheet(imageScale: number): string {
         cursor: ${cursor} !important;
         user-select: none !important;
         touch-action: pan-x pan-y !important;
+      }
+      /* epub.js adjustImages() caps every image at 95% of the page height
+         (!important). Stacked webtoon strips are meant to be read by width, so
+         the cap would shrink them to a narrow column. Lone pages keep it. */
+      html.reader-image-document:not(.reader-image-page) img,
+      html.reader-image-document:not(.reader-image-page) svg {
+        max-height: none !important;
       }
       html.reader-image-document svg image {
         user-select: none !important;

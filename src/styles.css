@@ -230,6 +230,20 @@ h1 {
   overflow-y: visible !important;
 }
 
+/* epub.js clears its views and then measures the empty container to size the
+   next page. A percentage min-height cannot resolve inside the auto-height
+   root, so let the container grow into the root's viewport-high min-height;
+   otherwise the next section is laid out with height 0. */
+.reader-shell.page.image-document-active .rendition-root {
+  display: flex !important;
+  flex-direction: column !important;
+}
+
+.reader-shell.page.image-document-active .rendition-root > div,
+.reader-shell.page.image-document-active .rendition-root .epub-container {
+  flex: 1 0 auto !important;
+}
+
 .rendition-root > div,
 .rendition-root .epub-container {
   max-width: 100%;

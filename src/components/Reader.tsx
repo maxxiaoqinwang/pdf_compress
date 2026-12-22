@@ -49,7 +49,13 @@ import {
   type LazyEpubResourceController
 } from "../lib/lazyEpubResources";
 import { getRenditionOptions } from "../lib/renditionOptions";
-import { advanceContinuousScroll, primeContinuousScroll } from "../lib/scrollAdvance";
+import {
+  advanceContinuousScroll,
+  advanceImageDocumentScroll,
+  keepImageDocumentScrollOnReformat,
+  primeContinuousScroll,
+  scrollImageDocumentToEnd
+} from "../lib/scrollAdvance";
 
 type ReaderProps = {
   file: File;
@@ -686,10 +692,21 @@ export function Reader({ file, onClose }: ReaderProps) {
         return;
       }
 
+      const pageMode = latestSettingsRef.current.readingMode === "page";
+      if (pageMode && advanceImageDocumentScroll(getRenderedContents(rendition), direction)) {
+        return;
+      }
+
       if (direction === "next") {
         await rendition.next();
       } else {
+        const previousDocuments = new Set(
+          getRenderedContents(rendition).map((contents) => contents.document)
+        );
         await rendition.prev();
+        if (pageMode) {
+          void landAtEndOfPreviousImageDocument(rendition, previousDocuments);
+        }
       }
       refreshCurrentProgress();
     } catch {
@@ -1598,6 +1615,7 @@ function registerContentEnhancements(
   lazyResources?: LazyEpubResourceController | null
 ) {
   rendition.hooks.content.register((contents: Contents) => {
+    keepImageDocumentScrollOnReformat(contents);
     lazyResources?.activateDocument(contents.document);
     applyImageScaleToContent(contents, settingsRef.current);
     onImageDocumentChange(
@@ -1634,7 +1652,9 @@ function getProgressSnapshot(
     }
   }
 
-  const explicitPercentage = getLocationPercentage(location);
+  // epub.js reports percentage 0 for every location until book.locations has
+  // been generated, which large books skip. Only trust it once locations exist.
+  const explicitPercentage = locationsReady ? getLocationPercentage(location) : null;
   if (explicitPercentage !== null) {
     const percent = getProgressPercent(location);
     return { percent, label: `${percent}%`, pagePosition };
@@ -1763,6 +1783,51 @@ function getOpeningMessage(file: File): string {
 
 function applyImageScaleToRenderedContents(rendition: Rendition, settings: ReaderSettings) {
   getRenderedContents(rendition).forEach((contents) => applyImageScaleToContent(contents, settings));
+}
+
+/**
+ * epub.js shows the previous section from its top. For a stacked-image
+ * chapter entered with the previous-page control, show its last screen.
+ * The content hook marks the document before epub.js has sized its iframe,
+ * and lazy images keep changing its height, so stay pinned to the end until
+ * the height settles, unless the reader scrolls up first.
+ */
+async function landAtEndOfPreviousImageDocument(
+  rendition: Rendition,
+  previousDocuments: Set<Document>
+) {
+  let target: Contents | null = null;
+  let pinnedTop = -1;
+  let lastHeight = -1;
+  let lastWidth = -1;
+  let stableFrames = 0;
+
+  for (let frame = 0; frame < 120 && stableFrames < 20; frame += 1) {
+    target ??=
+      getRenderedContents(rendition).find(
+        (contents) =>
+          !previousDocuments.has(contents.document) && scrollImageDocumentToEnd(contents)
+      ) ?? null;
+
+    const scroller = target?.document.scrollingElement;
+    if (target && scroller) {
+      // Resizing the iframe or decoding an image moves scrollTop without the
+      // reader touching anything; only an upward move in a steady layout is
+      // the reader scrolling away from the end.
+      const layoutChanged =
+        scroller.scrollHeight !== lastHeight || scroller.clientWidth !== lastWidth;
+      const atEnd = scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 2;
+      if (pinnedTop >= 0 && !layoutChanged && !atEnd && scroller.scrollTop < pinnedTop - 2) {
+        return;
+      }
+      scrollImageDocumentToEnd(target);
+      pinnedTop = scroller.scrollTop;
+      stableFrames = layoutChanged ? 0 : stableFrames + 1;
+      lastHeight = scroller.scrollHeight;
+      lastWidth = scroller.clientWidth;
+    }
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+  }
 }
 
 function getRenderedContents(rendition: Rendition): Contents[] {

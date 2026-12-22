@@ -233,6 +233,38 @@ describe("getImageScaleStylesheet", () => {
     expect(stylesheet).not.toMatch(/(^|\n)\s*html, body/);
     expect(stylesheet).not.toMatch(/(^|\n)\s*img\s*\{/);
   });
+
+  it("keeps multi-image chapters stacked and flex-centers only single-image pages", () => {
+    const stylesheet = getImageScaleStylesheet(100);
+    const documentBodyRule =
+      stylesheet.match(/html\.reader-image-document body \{([^}]*)\}/)?.[1] ?? "";
+    const singlePageBodyRule =
+      stylesheet.match(/html\.reader-image-page body \{([^}]*)\}/)?.[1] ?? "";
+
+    // A webtoon chapter is one XHTML file with dozens of <div><img></div>
+    // blocks. A row flex body squeezes every block to zero width.
+    expect(documentBodyRule).toContain("display: block !important");
+    expect(documentBodyRule).not.toContain("flex");
+    expect(singlePageBodyRule).toContain("display: flex !important");
+    expect(singlePageBodyRule).toContain("justify-content: center !important");
+    expect(stylesheet.indexOf("html.reader-image-page body")).toBeGreaterThan(
+      stylesheet.indexOf("html.reader-image-document body")
+    );
+  });
+
+  it("lifts epub.js' fit-to-height clamp for stacked strips but not for lone pages", () => {
+    const stylesheet = getImageScaleStylesheet(100);
+    const stripRule =
+      stylesheet.match(
+        /html\.reader-image-document:not\(\.reader-image-page\) img,\s*html\.reader-image-document:not\(\.reader-image-page\) svg \{([^}]*)\}/
+      )?.[1] ?? "";
+    const pageImageRule = stylesheet.match(/html\.reader-image-document img \{([^}]*)\}/)?.[1] ?? "";
+
+    // epub.js adjustImages() injects img { max-height: 95% of the page !important },
+    // which shrinks 720x4200 webtoon strips to a narrow column.
+    expect(stripRule).toContain("max-height: none !important");
+    expect(pageImageRule).not.toContain("max-height");
+  });
 });
 
 describe("getEstimatedSingleImageHeight", () => {
