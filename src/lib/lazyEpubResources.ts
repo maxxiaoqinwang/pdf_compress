@@ -78,8 +78,15 @@ const LAZY_SRCSET_ATTRIBUTE = "data-reader-lazy-srcset";
 const LAZY_BASE_ATTRIBUTE = "data-reader-lazy-base";
 const LAZY_NEEDS_SIZE_CLASS = "reader-lazy-needs-size";
 const MAX_CONCURRENT_IMAGE_LOADS = 2;
+// A 1x1 transparent GIF with real pixel data. The 26-byte "smallest GIF" has an
+// empty image block, which iOS decodes as a broken image ("?" icon).
 const TRANSPARENT_IMAGE =
-  "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+// epub.js sandboxes its iframe without allow-scripts, and WebKit then never runs
+// rAF, scroll, resize or load callbacks registered on that iframe's window or
+// document. The proximity loader therefore also re-checks on this interval from
+// the reader's own window, which WebKit does not block.
+const LAZY_SCAN_POLL_MS = 250;
 
 /**
  * epub.js normally creates Blob URLs for every manifest asset before the first
@@ -409,6 +416,7 @@ class LazyResourceLoader {
       state: "pending" | "queued" | "loading" | "loaded";
       objectUrl: string | null;
       forceLoad: boolean;
+      sized: boolean;
     };
 
     const records: ImageRecord[] = elements.flatMap((element) => {
@@ -422,7 +430,8 @@ class LazyResourceLoader {
               suffix: element.getAttribute(LAZY_SUFFIX_ATTRIBUTE) ?? "",
               state: "pending" as const,
               objectUrl: null,
-              forceLoad: false
+              forceLoad: false,
+              sized: false
             }
           ]
         : [];
@@ -432,7 +441,9 @@ class LazyResourceLoader {
     }
 
     const contentWindow = document.defaultView;
-    const schedulerWindow = contentWindow ?? window;
+    // Schedule from the reader's window: WebKit drops callbacks registered on
+    // the sandboxed iframe's window (see LAZY_SCAN_POLL_MS).
+    const schedulerWindow = window;
     const frameElement = contentWindow?.frameElement as HTMLElement | null;
     const scrollContainer = findReaderScrollContainer(frameElement);
     const loadQueue: ImageRecord[] = [];
@@ -457,6 +468,22 @@ class LazyResourceLoader {
       URL.revokeObjectURL(record.objectUrl);
       record.objectUrl = null;
       record.state = "pending";
+    };
+
+    // Keep the decoded aspect ratio so the image holds its height after it is
+    // unloaded again. Called from the load event and from every scan, because
+    // WebKit never delivers load events inside the sandboxed iframe.
+    const recordDecodedSize = (record: ImageRecord) => {
+      if (record.sized || record.element.localName.toLowerCase() !== "img") {
+        return;
+      }
+
+      const image = record.element as HTMLImageElement;
+      if (image.naturalWidth > 1 && image.naturalHeight > 1) {
+        image.style.setProperty("aspect-ratio", `${image.naturalWidth} / ${image.naturalHeight}`);
+        record.sizingElement.classList.remove(LAZY_NEEDS_SIZE_CLASS);
+        record.sized = true;
+      }
     };
 
     const finishLoad = (record: ImageRecord) => {
@@ -497,13 +524,7 @@ class LazyResourceLoader {
         if (record.element.localName.toLowerCase() === "img") {
           const image = record.element as HTMLImageElement;
           const handleDecoded = () => {
-            if (image.naturalWidth > 1 && image.naturalHeight > 1) {
-              image.style.setProperty(
-                "aspect-ratio",
-                `${image.naturalWidth} / ${image.naturalHeight}`
-              );
-              record.sizingElement.classList.remove(LAZY_NEEDS_SIZE_CLASS);
-            }
+            recordDecodedSize(record);
             scheduleScan();
           };
           if (image.complete) {
@@ -605,6 +626,9 @@ class LazyResourceLoader {
       const retainMaxX = rootRect.right + horizontalRetain;
 
       for (const record of records) {
+        if (record.state === "loaded") {
+          recordDecodedSize(record);
+        }
         const bounds = getAbsoluteBounds(record);
         const isNear =
           bounds.bottom >= loadMinY &&
@@ -634,9 +658,11 @@ class LazyResourceLoader {
     contentWindow?.addEventListener("scroll", scheduleScan, { passive: true });
     contentWindow?.addEventListener("resize", scheduleScan, { passive: true });
     document.addEventListener("load", scheduleScan, true);
+    const pollTimer = schedulerWindow.setInterval(scheduleScan, LAZY_SCAN_POLL_MS);
 
     const cleanup = () => {
       disposed = true;
+      schedulerWindow.clearInterval(pollTimer);
       if (animationFrame !== null) {
         schedulerWindow.cancelAnimationFrame(animationFrame);
       }
